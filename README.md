@@ -21,9 +21,8 @@ Browser werden zur Laufzeit nicht benötigt.
 - rechts daneben eine Modellvergleichsliste mit großem Namen, Tokenpreis und
   Intelligence Index; Datenstand, Preisbasis und Quellen sind sichtbar
 - Ausgabenlimit mit Prozentbalken und Limitlinie im Kostendiagramm
-- 14 Kalendertage einschließlich heute (UTC): grüne Kostenbalken und schmale blaue
-  Balken für API-Modellanfragen mit eigener Skala und täglichen Zahlenwerten;
-  ausschließlich der Hintergrund von Wochenenden ist abgesetzt
+- 14 Tage mit grünen API-Kosten, türkisen API-Anfragen und schmalen gelbgrünen
+  Balken für die täglich gemeldeten Codex-Tokens
 - kumulierter Ist-Verbrauch und kalenderbasierte Trendberechnung; der noch
   unvollständige heutige Tag wird aus der Prognosesteigung ausgeschlossen
 - vier kompakte Prognosepunkte für +7, +14, +21 und +28 Tage; der prognostizierte
@@ -181,16 +180,19 @@ API-Kosten, Tagesbuckets und Abrechnungsgrenzen werden konsistent in UTC
 ausgewertet. Liefert die API für heute noch keinen Kostenbetrag, steht dort
 `–` mit entsprechendem Hinweis. Kosten können später als Anfragen eintreffen.
 Das Tagesdiagramm zeigt deshalb zusätzlich die Anzahl der API-Modellanfragen.
-Die blauen Balken bleiben auch an Tagen ohne gemeldeten Kostenbetrag sichtbar.
-Beide Balkenreihen werden unabhängig skaliert; gleiche Höhe bedeutet keinen
-gleichen Geldwert. Fehlende Tageswerte erscheinen als `–`, ausdrücklich gemeldete
-Nullwerte als `0`. Die täglichen Modellanfragen und Tokens werden für 14 Tage
-abgerufen; die Sieben-Tage-Kennzahlen und Modellrangliste umfassen weiterhin nur
-die letzten sieben UTC-Kalendertage einschließlich heute. Die Codex-Nutzung aus
-dem ChatGPT-Abonnement ist in diesen API-Balken nicht enthalten.
-Für die neue Tagesansicht müssen Sammler und Viewer aktualisiert werden. Ältere
-Snapshots bleiben lesbar; ohne Tagesnutzung zeigen sie weiterhin die Kosten.
-Codex-Tokenstatistiken verwenden weiterhin den lokalen Kalendertag.
+Kosten, API-Anfragen und Codex-Tokens haben jeweils eine eigene Skala. Die
+türkisen Anfragen und die gelbgrünen Codex-Tokens sind auch an Tagen ohne
+gemeldete Kosten sichtbar. Ein Strich (`–`) kennzeichnet einen fehlenden Wert,
+`0` einen gemeldeten Nullwert. Die täglichen Modellanfragen und Tokens werden
+für 14 Tage abgerufen. Die Sieben-Tage-Kennzahlen und die Modellrangliste
+umfassen die letzten sieben UTC-Kalendertage einschließlich heute.
+
+Die Codex-Balken verwenden das von Codex gemeldete Tagesdatum (`startDate`).
+Die Werte stammen aus derselben Abfrage wie die Codex-Tokenkarten und fließen
+ausschließlich in die Codex-Anzeige ein. Trend und Prognose in Blau beziehen
+sich auf die API-Kosten. Für die Balken benötigen Sammler und Viewer die neue
+Version. Bei älteren Snapshots oder ganz fehlenden Codex-Tageswerten entfällt
+die dritte Reihe. Die Codex-Tokenkarten verwenden den lokalen Kalendertag.
 Codex-Limitkarten benennen die tatsächlich gemeldete Fensterdauer, etwa `7 Tage`
 oder `5 Stunden`. Nur bei fehlender oder nichtpositiver Dauer bleibt die Beschriftung
 `Primär` beziehungsweise `Sekundär`; Prozente und Resetzeiten werden unverändert übernommen.
@@ -578,3 +580,25 @@ Bei schmalen Fenstern stehen die Buttons unter der Überschrift.
 Ein Klick auf den Statusbereich mit `↻` startet sofort eine Aktualisierung;
 während einer laufenden Abfrage wird keine zweite gestartet. Das Zahnrad
 öffnet die Einstellungen, ebenso wie F2.
+
+
+## ChatGPT-Anmeldung direkt im Dashboard
+
+Unter Windows startet **Einstellungen → Mit ChatGPT anmelden …** die Anmeldung
+für das separate Codex-Profil des Dashboards. Das PowerShell-Skript ist als
+`CODEX_LOGIN_SCRIPT` in der EXE eingebettet und wird bei Bedarf unverändert
+in `%LOCALAPPDATA%\OpenAIUsageDashboard\Helpers` gespeichert. Der Dateiname
+enthält den Skripthash; eine veränderte vorhandene Kopie wird nicht ausgeführt.
+Ein separates Skript muss nicht verteilt werden. Nach erfolgreicher Anmeldung
+startet das Dashboard seinen Codex-App-Server neu und aktualisiert automatisch.
+
+Die Codex-CLI muss auf dem Windows-PC installiert sein. Der Read-only-Admin-Key
+für Organisationsdaten und die ChatGPT-Anmeldung für Codex sind voneinander
+unabhängig. Fehlende, abgelaufene oder ungültige Anmeldung wird im Status,
+bei leeren Limits und in den Codex-Karten ausdrücklich angezeigt.
+
+Der Aktualisierungsthread meldet auch unerwartete Fehler zurück. Fehler beim
+optionalen Nachladen von Modellinformationen verwerfen die Nutzungsdaten nicht.
+Ein unerwartet beendeter Hintergrundthread wird wieder freigegeben. Die letzten
+gespeicherten Preisinformationen bleiben bei fehlgeschlagenem Abruf erhalten.
+Abrufphasen werden im lokalen Display-Diagnoselog mitprotokolliert.

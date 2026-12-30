@@ -63,7 +63,8 @@ uses
   System.DateUtils,
   System.Generics.Collections,
   System.Math,
-  System.StrUtils
+  System.StrUtils,
+  Dashboard.CodexAuth
   {$IF Defined(MSWINDOWS)}
   , System.IOUtils
   {$ENDIF}
@@ -1011,7 +1012,9 @@ var
   Parsed, BucketsValue: TJSONValue;
   Root, Summary, Bucket: TJSONObject;
   Buckets: TJSONArray;
-  I: Integer;
+  DailyUsage: TArray<TCodexDailyUsage>;
+  DayIndexes: TDictionary<Integer, Integer>;
+  I, DayIndex: Integer;
   BucketDay, TodayValue, SevenDayStart, MonthStart: TDateTime;
   Tokens, TodayTokens, SevenDayTokens, MonthTokens: Int64;
   LifetimeAvailable, DailyAvailable, TodayAvailable: Boolean;
@@ -1020,6 +1023,7 @@ begin
   ASnapshot.CodexLifetimeAvailable := False;
   ASnapshot.CodexDailyUsageAvailable := False;
   ASnapshot.CodexTodayUsageAvailable := False;
+  ASnapshot.CodexDailyUsage := nil;
   Parsed := TJSONObject.ParseJSONValue(AJson);
   try
     if not (Parsed is TJSONObject) then
@@ -1044,15 +1048,34 @@ begin
     if BucketsValue is TJSONArray then
     begin
       Buckets := TJSONArray(BucketsValue);
-      for I := 0 to Buckets.Count - 1 do
+      SetLength(DailyUsage, Buckets.Count);
+      DayIndexes := TDictionary<Integer, Integer>.Create;
+      try
+        for I := 0 to Buckets.Count - 1 do
+        begin
+          if not (Buckets.Items[I] is TJSONObject) then
+            raise EConvertError.Create('Ungültiger Codex-Tageswert');
+          Bucket := TJSONObject(Buckets.Items[I]);
+          if not TryParseUsageDay(JsonString(Bucket, 'startDate', ''), BucketDay) or
+             not (Bucket.GetValue('tokens') is TJSONNumber) or
+             not TryJsonInt64(Bucket, 'tokens', Tokens) then
+            raise EConvertError.Create('Unvollständiger Codex-Tageswert');
+          if not DayIndexes.TryGetValue(Trunc(BucketDay), DayIndex) then
+          begin
+            DayIndex := DayIndexes.Count;
+            DayIndexes.Add(Trunc(BucketDay), DayIndex);
+            DailyUsage[DayIndex].Day := BucketDay;
+          end;
+          Inc(DailyUsage[DayIndex].Tokens, Max(Int64(0), Tokens));
+        end;
+        SetLength(DailyUsage, DayIndexes.Count);
+      finally
+        DayIndexes.Free;
+      end;
+      for I := 0 to High(DailyUsage) do
       begin
-        if not (Buckets.Items[I] is TJSONObject) then
-          raise EConvertError.Create('Ungültiger Codex-Tageswert');
-        Bucket := TJSONObject(Buckets.Items[I]);
-        if not TryParseUsageDay(JsonString(Bucket, 'startDate', ''),
-          BucketDay) or not (Bucket.GetValue('tokens') is TJSONNumber) then
-          raise EConvertError.Create('Unvollständiger Codex-Tageswert');
-        Tokens := Max(Int64(0), JsonInt64(Bucket, 'tokens'));
+        BucketDay := DailyUsage[I].Day;
+        Tokens := DailyUsage[I].Tokens;
         if SameDate(BucketDay, TodayValue) then
         begin
           TodayTokens := TodayTokens + Tokens;
@@ -1064,6 +1087,7 @@ begin
           MonthTokens := MonthTokens + Tokens;
       end;
     end;
+    ASnapshot.CodexDailyUsage := DailyUsage;
     ASnapshot.CodexTodayTokens := TodayTokens;
     ASnapshot.CodexSevenDayTokens := SevenDayTokens;
     ASnapshot.CodexMonthTokens := MonthTokens;
@@ -1085,7 +1109,7 @@ function TCodexClient.Enrich(ASnapshot: TUsageSnapshot;
   out AError: string): Boolean;
 {$IF Defined(MSWINDOWS)}
 var
-  RateJson, UsageJson, RateError, UsageError: string;
+  RateJson, UsageJson, RateError, UsageError, AuthenticationError: string;
   RateOK, UsageOK: Boolean;
 {$ENDIF}
 begin
@@ -1104,6 +1128,7 @@ begin
     ASnapshot.CodexLifetimeAvailable := False;
     ASnapshot.CodexDailyUsageAvailable := False;
     ASnapshot.CodexTodayUsageAvailable := False;
+    ASnapshot.CodexDailyUsage := nil;
     ASnapshot.CodexRateLimitsAvailable := False;
     ASnapshot.CodexError := '';
     MergeCodexLimits(ASnapshot, nil);
@@ -1156,6 +1181,12 @@ begin
     else
       AError := UsageError;
 
+    AuthenticationError := CodexAuthenticationMessage(AError);
+    if AuthenticationError <> '' then
+    begin
+      CodexDiagnostic('authentication error=' + AError);
+      AError := AuthenticationError;
+    end;
     if not Result then
       StopServer
     else if not ContainsText(ASnapshot.SourceText, 'Codex App Server') then

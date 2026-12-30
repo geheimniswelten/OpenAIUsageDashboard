@@ -21,7 +21,7 @@ type
       const ABold: Boolean = False; const AAlign: TTextAlign = TTextAlign.Leading; const AVertical: TTextAlign = TTextAlign.Center);
     procedure Box(const ACanvas: TCanvas; const ARect: TRectF; const AFill, AStroke: TAlphaColor; const ARadius: Single = 14);
     procedure DrawHeader(const ACanvas: TCanvas; const ARect: TRectF);
-    procedure DrawKpi(const ACanvas: TCanvas; const ARect: TRectF; const ACaption, AValue, ADetail: string; const AAccent: Boolean = False);
+    procedure DrawKpi(const ACanvas: TCanvas; const ARect: TRectF; const ACaption, AValue, ADetail: string; const AAccent: Boolean = False; const ACodex: Boolean = False);
     procedure DrawChart(const ACanvas: TCanvas; const ARect: TRectF);
     procedure DrawModels(const ACanvas: TCanvas; const ARect: TRectF);
     procedure DrawServices(const ACanvas: TCanvas; const ARect: TRectF);
@@ -40,8 +40,10 @@ type
 implementation
 
 uses
+  Dashboard.CodexAuth,
   System.SysUtils,
   System.DateUtils,
+  System.StrUtils,
   System.Math,
   Dashboard.DetailLayout;
 
@@ -54,13 +56,17 @@ const
   CMuted = TAlphaColor($FF83CDB1);
   CFaint = TAlphaColor($FF477C69);
   CGreen = TAlphaColor($FF70EDAF);
-  CLime = TAlphaColor($FFB1F56B);
-  CBluePanel = TAlphaColor($FF0A2330);
-  CBlueBorder = TAlphaColor($FF245C76);
+  CRequests = TAlphaColor($FF52CACE);
+  CCodex = TAlphaColor($FFB6CE53);
+  CCodexMuted = TAlphaColor($FFB4C688);
+  CCodexPanel = TAlphaColor($FF192512);
+  CCodexCard = TAlphaColor($FF111E0E);
+  CCodexBorder = TAlphaColor($FF495E29);
+  CCodexTrack = TAlphaColor($FF334423);
   CBlue = TAlphaColor($FF67C9F4);
   CWarning = TAlphaColor($FFFFD166);
   CWeekend = TAlphaColor($FF10251D);
-  CForecast = TAlphaColor($FF17342A);
+  CForecast = TAlphaColor($FF102936);
 
 function Clamp(const V, AMin, AMax: Single): Single;
 begin
@@ -134,14 +140,14 @@ begin
   end;
 end;
 
-function LimitColor(const Used: Double): TAlphaColor;
+function LimitColor(const Used: Double; const AStandard: TAlphaColor = CGreen): TAlphaColor;
 begin
   if Used >= 90 then
     Result := TAlphaColor($FFFF7B72)
   else if Used >= 75 then
     Result := CWarning
   else
-    Result := CGreen;
+    Result := AStandard;
 end;
 
 { TDashboardRenderer }
@@ -263,11 +269,20 @@ begin
 end;
 
 procedure TDashboardRenderer.DrawKpi(const ACanvas: TCanvas; const ARect: TRectF;
-  const ACaption, AValue, ADetail: string; const AAccent: Boolean);
+  const ACaption, AValue, ADetail: string; const AAccent, ACodex: Boolean);
 var
-  FillColor, BorderColor: TAlphaColor;
+  FillColor, BorderColor, CaptionColor, ValueColor: TAlphaColor;
 begin
-  if AAccent then
+  CaptionColor := CMuted;
+  ValueColor := CText;
+  if ACodex then
+  begin
+    FillColor := CCodexCard;
+    BorderColor := CCodexBorder;
+    CaptionColor := CCodexMuted;
+    ValueColor := CCodex;
+  end
+  else if AAccent then
   begin
     FillColor := TAlphaColor($FF0C2A20);
     BorderColor := TAlphaColor($FF2A7E5A);
@@ -279,12 +294,12 @@ begin
   end;
   Box(ACanvas, ARect, FillColor, BorderColor);
   Text(ACanvas, TRectF.Create(ARect.Left + 18 * FScale, ARect.Top + 10 * FScale,
-    ARect.Right - 12 * FScale, ARect.Top + 36 * FScale), ACaption, 12, CMuted);
+    ARect.Right - 12 * FScale, ARect.Top + 36 * FScale), ACaption, 12, CaptionColor);
   Text(ACanvas, TRectF.Create(ARect.Left + 18 * FScale, ARect.Top + 35 * FScale,
-    ARect.Right - 12 * FScale, ARect.Bottom - 23 * FScale), AValue, 31, CText, True,
+    ARect.Right - 12 * FScale, ARect.Bottom - 23 * FScale), AValue, 31, ValueColor, True,
     TTextAlign.Leading, TTextAlign.Center);
   Text(ACanvas, TRectF.Create(ARect.Left + 18 * FScale, ARect.Bottom - 27 * FScale,
-    ARect.Right - 12 * FScale, ARect.Bottom - 7 * FScale), ADetail, 9, CMuted);
+    ARect.Right - 12 * FScale, ARect.Bottom - 7 * FScale), ADetail, 9, CaptionColor);
 end;
 
 procedure TDashboardRenderer.DrawChart(const ACanvas: TCanvas; const ARect: TRectF);
@@ -298,20 +313,63 @@ var
   PreviousPoint, Point: TPointF;
   HasPrevious, FirstForecast, NewPeriodSeen: Boolean;
   LimitText: string;
+  CodexMax: Int64;
+  LegendX, LegendY, RowH, ResetWidth: Single;
+  ShowCodex: Boolean;
+
+  procedure Legend(const ACaption: string; const AColor: TAlphaColor);
+  var
+    W: Single;
+  begin
+    SetFont(ACanvas, 9);
+    W := ACanvas.TextWidth(ACaption) + 4 * FScale;
+    if LegendX + W > ARect.Right - 15 * FScale then
+    begin
+      LegendX := ARect.Left + 18 * FScale;
+      LegendY := LegendY + 20 * FScale;
+    end;
+    Text(ACanvas, TRectF.Create(LegendX, LegendY, LegendX + W, LegendY + 20 * FScale),
+      ACaption, 9, AColor);
+    LegendX := LegendX + W + 22 * FScale;
+  end;
+
+  function DailyLabel(const AValue: Int64): string;
+  begin
+    Result := CompactNumber(AValue);
+    SetFont(ACanvas, 8);
+    if ACanvas.TextWidth(Result) > CellWidth - 2 then
+    begin
+      Result := StringReplace(Result, ' Tsd.', 'k', []);
+      Result := StringReplace(Result, ' Mio.', 'M', []);
+      Result := StringReplace(Result, ' Mrd.', 'G', []);
+    end;
+  end;
+
 begin
   Box(ACanvas, ARect, CPanel, CBorder);
   HeaderRect := TRectF.Create(ARect.Left + 16 * FScale, ARect.Top + 8 * FScale, ARect.Right - 16 * FScale, ARect.Top + 43 * FScale);
-  Text(ACanvas, HeaderRect, 'Kosten & API-Anfragen · 14 Tage + 4-Wochen-Prognose', 15, CText, True);
-  Text(ACanvas, TRectF.Create(ARect.Left + 18 * FScale, ARect.Top + 39 * FScale,  ARect.Left + 255 * FScale, ARect.Top + 64 * FScale),
-    'Grün: Kosten (' + FSnapshot.Currency + ')', 9, CGreen);
-  Text(ACanvas, TRectF.Create(ARect.Left + 265 * FScale, ARect.Top + 39 * FScale, ARect.Right - 18 * FScale, ARect.Top + 64 * FScale),
-    'Blau: Anfragen · eigene Skala  |  Weiß: gemeldete Kosten summiert  |  Tage in UTC', 9, CBlue);
-  Plot := TRectF.Create(ARect.Left + 18 * FScale, ARect.Top + 72 * FScale, ARect.Right - 18 * FScale, ARect.Bottom - 22 * FScale);
-  if (Plot.Width < 100) or (Plot.Height < 80) then
-    Exit;
-
   Actual := FSnapshot.GetDailyChartDays(14);
   N := Length(Actual);
+  ShowCodex := False;
+  CodexMax := 1;
+  for I := 0 to N - 1 do
+    if Actual[I].HasCodexData then
+    begin
+      ShowCodex := True;
+      CodexMax := Max(CodexMax, Actual[I].CodexTokens);
+    end;
+  Text(ACanvas, HeaderRect, 'Nutzung · 14 Tage + 4-Wochen-Prognose', 15, CText, True);
+  LegendX := ARect.Left + 18 * FScale;
+  LegendY := ARect.Top + 41 * FScale;
+  Legend('API-Kosten (' + FSnapshot.Currency + ')', CGreen);
+  Legend('API-Anfragen', CRequests);
+  if ShowCodex then Legend('Codex-Tokens', CCodex);
+  Legend('Kosten summiert', CText);
+  Legend('Trend & Prognose', CBlue);
+  Legend('Je Reihe eigene Skala · API in UTC', CMuted);
+  Plot := TRectF.Create(ARect.Left + 18 * FScale, LegendY + 29 * FScale, ARect.Right - 18 * FScale, ARect.Bottom - 22 * FScale);
+  if (Plot.Width < 100) or (Plot.Height < 80) then
+    Exit;
   if N = 0 then
   begin
     Text(ACanvas, Plot, 'Noch keine Kosten- oder Nutzungsdaten', 13, CMuted, False, TTextAlign.Center);
@@ -328,8 +386,8 @@ begin
     if Actual[I].HasRequestData then
       RequestMax := Max(RequestMax, Actual[I].Requests);
   end;
-  { Reserve two label rows above the bars, one per independent unit. }
-  GraphTop := Plot.Top + 47 * FScale;
+  RowH := Max(12, 20 * FScale);
+  GraphTop := Plot.Top + (2 + Ord(ShowCodex)) * RowH + 7 * FScale;
   GraphBottom := Plot.Bottom - 25 * FScale;
   GraphHeight := Max(1, GraphBottom - GraphTop);
   { Keep the actual and forecast scale independent of the spending limit. }
@@ -371,32 +429,49 @@ begin
   ACanvas.Stroke.Dash := TStrokeDash.Dot;
   ACanvas.DrawLine(TPointF.Create(Plot.Left + ActualWidth, Plot.Top), TPointF.Create(Plot.Left + ActualWidth, Plot.Bottom), 1);
 
-  { Costs and model requests have independent scales and a shared date axis. }
+  { Each series has its own scale and uses the reported calendar date. }
   for I := 0 to N - 1 do
   begin
     X := Plot.Left + I * CellWidth;
     Y := GraphBottom - GraphHeight * (Actual[I].Amount / BarMax);
-    BarRect := TRectF.Create(X + CellWidth * 0.19, Y, X + CellWidth * 0.64, GraphBottom);
-    ACanvas.Fill.Color := IfThen(SameDate(Actual[I].Day, DateOf(TTimeZone.Local.ToUniversalTime(FSnapshot.LastUpdated))), CLime, CGreen);
+    BarRect := TRectF.Create(X + CellWidth * 0.10, Y, X + CellWidth * 0.52, GraphBottom);
+    ACanvas.Fill.Color := CGreen;
     if Actual[I].Amount > 0 then
       ACanvas.FillRect(BarRect, 5 * FScale, 5 * FScale, [TCorner.TopLeft, TCorner.TopRight], 0.88);
     if Actual[I].HasRequestData then
     begin
       Y := GraphBottom - GraphHeight * (Actual[I].Requests / RequestMax);
-      BarRect := TRectF.Create(X + CellWidth * 0.72, Y, X + CellWidth * 0.82, GraphBottom);
-      ACanvas.Fill.Color := CBlue;
+      BarRect := TRectF.Create(X + CellWidth * 0.60, Y, X + CellWidth * 0.71, GraphBottom);
+      ACanvas.Fill.Color := CRequests;
       if Actual[I].Requests > 0 then
         ACanvas.FillRect(BarRect, 2 * FScale, 2 * FScale, [TCorner.TopLeft, TCorner.TopRight], 0.95);
-      LimitText := CompactNumber(Actual[I].Requests);
+      LimitText := DailyLabel(Actual[I].Requests);
     end
     else
       LimitText := '–';
-    Text(ACanvas, TRectF.Create(X, Plot.Top + 20 * FScale, X + CellWidth, Plot.Top + 40 * FScale), LimitText, 8, CBlue, False, TTextAlign.Center);
+    Text(ACanvas, TRectF.Create(X, Plot.Top + RowH, X + CellWidth, Plot.Top + 2 * RowH),
+      LimitText, 8, CRequests, False, TTextAlign.Center);
+    if ShowCodex then
+    begin
+      if Actual[I].HasCodexData then
+      begin
+        Y := GraphBottom - GraphHeight * (Actual[I].CodexTokens / CodexMax);
+        BarRect := TRectF.Create(X + CellWidth * 0.79, Y, X + CellWidth * 0.90, GraphBottom);
+        ACanvas.Fill.Color := CCodex;
+        if Actual[I].CodexTokens > 0 then
+          ACanvas.FillRect(BarRect, 2 * FScale, 2 * FScale, [TCorner.TopLeft, TCorner.TopRight], 1);
+        LimitText := DailyLabel(Actual[I].CodexTokens);
+      end
+      else
+        LimitText := '–';
+      Text(ACanvas, TRectF.Create(X, Plot.Top + 2 * RowH, X + CellWidth, Plot.Top + 3 * RowH),
+        LimitText, 8, CCodex, False, TTextAlign.Center);
+    end;
     if Actual[I].HasCostData or (Actual[I].Amount <> 0) then
-      Text(ACanvas, TRectF.Create(X, Plot.Top, X + CellWidth, Plot.Top + 20 * FScale), FormatFloat('0.00', Actual[I].Amount, GermanFormatSettings), 
+      Text(ACanvas, TRectF.Create(X, Plot.Top, X + CellWidth, Plot.Top + RowH), FormatFloat('0.00', Actual[I].Amount, GermanFormatSettings),
         8, CGreen, False, TTextAlign.Center)
     else
-      Text(ACanvas, TRectF.Create(X, Plot.Top, X + CellWidth, Plot.Top + 20 * FScale), '–', 8, CGreen, False, TTextAlign.Center);
+      Text(ACanvas, TRectF.Create(X, Plot.Top, X + CellWidth, Plot.Top + RowH), '–', 8, CGreen, False, TTextAlign.Center);
     LabelRect := TRectF.Create(X, Plot.Bottom - 22 * FScale, X + CellWidth, Plot.Bottom);
     Text(ACanvas, LabelRect, FormatDateTime('dd.mm.', Actual[I].Day), 8, CMuted, False, TTextAlign.Center);
   end;
@@ -412,8 +487,14 @@ begin
     ACanvas.DrawLine(TPointF.Create(Plot.Left, LimitY), TPointF.Create(Plot.Right, LimitY), 0.82);
     UsedPct := 100 * FSnapshot.PeriodCost / FSnapshot.SpendingLimit;
     LimitText := Format('Limit %s · %.0f%%', [FormatMoney(FSnapshot.SpendingLimit, FSnapshot.Currency), UsedPct]);
-    Text(ACanvas, TRectF.Create(Plot.Left + 4 * FScale, LimitY + 2 * FScale, Plot.Left + 254 * FScale,
-      LimitY + 21 * FScale), LimitText, 9, CWarning, True, TTextAlign.Leading);
+    SetFont(ACanvas, 9, True);
+    LabelRect := TRectF.Create(Plot.Left, LimitY + 2 * FScale,
+      Plot.Left + ACanvas.TextWidth(LimitText) + 10 * FScale, LimitY + 21 * FScale);
+    if LabelRect.Bottom > GraphBottom then
+      LabelRect.Offset(0, -23 * FScale);
+    ACanvas.Fill.Color := CPanel;
+    ACanvas.FillRect(LabelRect, 0.94);
+    Text(ACanvas, LabelRect, LimitText, 9, CWarning, True, TTextAlign.Center);
   end;
 
   { Cumulative actual line, resetting at the configured billing boundary. }
@@ -457,17 +538,17 @@ begin
   begin
     TrendStart := FSnapshot.ForecastDailyRate * Max(0, DaysBetween(Actual[TrendIndex].Day, FSnapshot.PeriodStart));
     TrendEnd := FSnapshot.ForecastDailyRate * Max(0, DaysBetween(Actual[N - 1].Day, FSnapshot.PeriodStart));
-    ACanvas.Stroke.Color := CGreen;
+    ACanvas.Stroke.Color := CBlue;
     ACanvas.Stroke.Thickness := Max(1, 1.3 * FScale);
     ACanvas.Stroke.Dash := TStrokeDash.Dash;
     ACanvas.DrawLine(TPointF.Create(Plot.Left + (TrendIndex + 0.5) * CellWidth, GraphBottom - GraphHeight * TrendStart / LineMax),
-      TPointF.Create(Plot.Left + ActualWidth - CellWidth * 0.5, GraphBottom - GraphHeight * TrendEnd / LineMax), 0.48);
+      TPointF.Create(Plot.Left + ActualWidth - CellWidth * 0.5, GraphBottom - GraphHeight * TrendEnd / LineMax), 0.65);
   end;
 
   { Four compact future slots, each representing one week. }
   FirstForecast := True;
   NewPeriodSeen := False;
-  ACanvas.Stroke.Color := CLime;
+  ACanvas.Stroke.Color := CBlue;
   ACanvas.Stroke.Thickness := Max(1.5, 2 * FScale);
   ACanvas.Stroke.Dash := TStrokeDash.Dot;
   for I := 0 to High(FSnapshot.Forecast) do
@@ -481,9 +562,14 @@ begin
       NewPeriodSeen := True;
       ACanvas.Stroke.Color := CFaint;
       ACanvas.DrawLine(TPointF.Create(X - ForecastWidth * 0.08, Plot.Top), TPointF.Create(X - ForecastWidth * 0.08, Plot.Bottom - 25 * FScale), 0.8);
-      Text(ACanvas, TRectF.Create(X - 80 * FScale, Plot.Top + 22 * FScale, X + 80 * FScale, Plot.Top + 42 * FScale), 'Abrechnung → 0',
+      ResetWidth := Min(150 * FScale, ForecastWidth);
+      LabelRect.Left := Clamp(X - ResetWidth / 2, Plot.Right - ForecastWidth, Plot.Right - ResetWidth);
+      LabelRect.Right := LabelRect.Left + ResetWidth;
+      LabelRect.Top := Plot.Top + RowH;
+      LabelRect.Bottom := Plot.Top + 2 * RowH;
+      Text(ACanvas, LabelRect, 'Abrechnung → 0',
         8, CMuted, False, TTextAlign.Center);
-      ACanvas.Stroke.Color := CLime;
+      ACanvas.Stroke.Color := CBlue;
       FirstForecast := True;
     end;
     if FirstForecast then
@@ -494,10 +580,10 @@ begin
     end
     else
       ACanvas.DrawLine(PreviousPoint, Point, 1);
-    ACanvas.Fill.Color := CLime;
+    ACanvas.Fill.Color := CBlue;
     ACanvas.FillEllipse(TRectF.Create(X - 4 * FScale, Y - 4 * FScale, X + 4 * FScale, Y + 4 * FScale), 1);
     Text(ACanvas, TRectF.Create(X - ForecastWidth * 0.12, Plot.Top + 3 * FScale, X + ForecastWidth * 0.12,
-      Plot.Top + 21 * FScale), FormatMoney(FSnapshot.Forecast[I].Cumulative, FSnapshot.Currency), 8, CLime, True, TTextAlign.Center);
+      Plot.Top + 21 * FScale), FormatMoney(FSnapshot.Forecast[I].Cumulative, FSnapshot.Currency), 8, CBlue, True, TTextAlign.Center);
     Text(ACanvas, TRectF.Create(X - ForecastWidth * 0.12, Plot.Bottom - 22 * FScale, X + ForecastWidth * 0.12, Plot.Bottom),
       '+' + IntToStr((I + 1) * 7) + ' T', 8, CMuted, False, TTextAlign.Center);
     PreviousPoint := Point;
@@ -553,7 +639,7 @@ begin
     Y := ARect.Top + 41 * FScale + RowIndex * (CellH + Gap);
     Card := TRectF.Create(X, Y, X + CellW, Y + CellH);
     if I = 0 then
-      Box(ACanvas, Card, CBluePanel, CBlueBorder, 9)
+      Box(ACanvas, Card, CPanelAlt, CBorder, 9)
     else
       Box(ACanvas, Card, TAlphaColor($FF081B14), CBorder, 9);
 
@@ -583,8 +669,8 @@ begin
       else
         ModelFontSize := 13.5;
       Text(ACanvas, NameRect, FitModelName(FSnapshot.Models[ModelIndex].Model, NameRect.Width, ModelFontSize), ModelFontSize, CText, True, TTextAlign.Center);
-      Text(ACanvas, RequestRect, CompactNumber(FSnapshot.Models[ModelIndex].Requests), 25.2, CBlue, True, TTextAlign.Center);
-      Text(ACanvas, TokenRect, CompactNumber(FSnapshot.Models[ModelIndex].Tokens), 21, CLime, True, TTextAlign.Center);
+      Text(ACanvas, RequestRect, CompactNumber(FSnapshot.Models[ModelIndex].Requests), 25.2, CRequests, True, TTextAlign.Center);
+      Text(ACanvas, TokenRect, CompactNumber(FSnapshot.Models[ModelIndex].Tokens), 21, CGreen, True, TTextAlign.Center);
     end
     else
       Text(ACanvas, Card, '–', 13, CFaint, False, TTextAlign.Center);
@@ -741,8 +827,10 @@ var
   Gap, CardW, X, Pct: Single;
   R, Track, Fill: TRectF;
   ResetText, NameText, CreditText, BalanceText: string;
+  IsCodex: Boolean;
+  NormalColor, DetailColor: TAlphaColor;
 begin
-  Box(ACanvas, ARect, CBluePanel, CBlueBorder);
+  Box(ACanvas, ARect, CPanel, CBorder);
   Text(ACanvas, TRectF.Create(ARect.Left + 15 * FScale, ARect.Top + 5 * FScale,
     ARect.Right - 12 * FScale, ARect.Top + 34 * FScale), 'Limits · Prozentverbrauch', 15, CText, True);
   Count := Min(4, Length(FSnapshot.RateLimits));
@@ -755,13 +843,13 @@ begin
   begin
     X := ARect.Left + 15 * FScale;
     R := TRectF.Create(X, ARect.Top + 38 * FScale, X + CardW, ARect.Bottom - 10 * FScale);
-    Box(ACanvas, R, TAlphaColor($FF091D25), CBlueBorder, 10);
+    Box(ACanvas, R, CPanelAlt, CBorder, 10);
     Pct := Max(0, 100 * FSnapshot.PeriodCost / FSnapshot.SpendingLimit);
     Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 5 * FScale, R.Right - 80 * FScale, R.Top + 27 * FScale), 'API-Ausgaben', 9, CText, True);
     Text(ACanvas, TRectF.Create(R.Right - 80 * FScale, R.Top + 5 * FScale, R.Right - 9 * FScale, R.Top + 27 * FScale),
       FormatLimitPercent(Pct), 15, LimitColor(Pct), True, TTextAlign.Trailing);
     Track := TRectF.Create(R.Left + 10 * FScale, R.Top + 34 * FScale, R.Right - 10 * FScale, R.Top + 42 * FScale);
-    ACanvas.Fill.Color := TAlphaColor($FF1C4355);
+    ACanvas.Fill.Color := CBorder;
     ACanvas.FillRect(Track, 4 * FScale, 4 * FScale, AllCorners, 1);
     Fill := Track;
     Fill.Right := Fill.Left + Fill.Width * Clamp(Pct, 0, 100) / 100;
@@ -775,29 +863,41 @@ begin
   begin
     X := ARect.Left + 15 * FScale + I * (CardW + Gap);
     R := TRectF.Create(X, ARect.Top + 38 * FScale, X + CardW, ARect.Bottom - 10 * FScale);
-    Box(ACanvas, R, TAlphaColor($FF091D25), CBlueBorder, 10);
     with FSnapshot.RateLimits[I - Ord(FSnapshot.SpendingLimit > 0)] do
     begin
+      IsCodex := Id.StartsWith('codex', True);
+      if IsCodex then
+      begin
+        Box(ACanvas, R, CCodexCard, CCodexBorder, 10);
+        NormalColor := CCodex;
+        DetailColor := CCodexMuted;
+      end
+      else
+      begin
+        Box(ACanvas, R, CPanelAlt, CBorder, 10);
+        NormalColor := CGreen;
+        DetailColor := CMuted;
+      end;
       Pct := Max(0, UsedPercent);
       NameText := Name;
-      Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 5 * FScale, R.Right - 80 * FScale, R.Top + 27 * FScale), NameText, 9, CText, True);
+      Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 5 * FScale, R.Right - 80 * FScale, R.Top + 27 * FScale), NameText, 9, NormalColor, True);
       Text(ACanvas, TRectF.Create(R.Right - 80 * FScale, R.Top + 5 * FScale, R.Right - 9 * FScale, R.Top + 27 * FScale), FormatLimitPercent(Pct),
-        15, LimitColor(Pct), True, TTextAlign.Trailing);
+        15, LimitColor(Pct, NormalColor), True, TTextAlign.Trailing);
       Track := TRectF.Create(R.Left + 10 * FScale, R.Top + 34 * FScale, R.Right - 10 * FScale, R.Top + 42 * FScale);
-      ACanvas.Fill.Color := TAlphaColor($FF1C4355);
+      ACanvas.Fill.Color := IfThen(IsCodex, CCodexTrack, CBorder);
       ACanvas.FillRect(Track, 4 * FScale, 4 * FScale, AllCorners, 1);
       Fill := Track;
       Fill.Right := Fill.Left + Fill.Width * Clamp(Pct, 0, 100) / 100;
-      ACanvas.Fill.Color := LimitColor(Pct);
+      ACanvas.Fill.Color := LimitColor(Pct, NormalColor);
       ACanvas.FillRect(Fill, 4 * FScale, 4 * FScale, AllCorners, 1);
       if ResetsAt > 0 then
         ResetText := WindowName + ' · Reset ' + FormatDateTime('dd.mm. hh:nn', ResetsAt)
       else
         ResetText := WindowName;
-      if Available and (UsedPercent >= 100) and Id.StartsWith('codex', True) then
+      if Available and (UsedPercent >= 100) and IsCodex then
       begin
         Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 45 * FScale,
-          R.Right - 10 * FScale, R.Top + 62 * FScale), ResetText, 8, CMuted);
+          R.Right - 10 * FScale, R.Top + 62 * FScale), ResetText, 8, DetailColor);
         if UsesCredits then
           CreditText := 'Credits werden verbraucht'
         else if CreditUsageBlocked then
@@ -820,17 +920,20 @@ begin
         Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 62 * FScale,
           R.Right - 10 * FScale, R.Top + 80 * FScale), CreditText, 8, CWarning, True);
         Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 80 * FScale,
-          R.Right - 10 * FScale, R.Bottom - 3 * FScale), BalanceText, 8, CText);
+          R.Right - 10 * FScale, R.Bottom - 3 * FScale), BalanceText, 8, CCodex);
       end
       else
-        Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 45 * FScale, R.Right - 10 * FScale, R.Bottom - 3 * FScale), ResetText, 8, CMuted);
+        Text(ACanvas, TRectF.Create(R.Left + 10 * FScale, R.Top + 45 * FScale, R.Right - 10 * FScale, R.Bottom - 3 * FScale), ResetText, 8, DetailColor);
     end;
     Inc(I);
   end;
   if Cards = 1 then
     if (Count = 0) and (FSnapshot.SpendingLimit <= 0) then
       Text(ACanvas, TRectF.Create(ARect.Left + 15 * FScale, ARect.Top + 38 * FScale, ARect.Right - 15 * FScale, ARect.Bottom - 10 * FScale),
-        'Kein Limit geliefert. Ein Budget kann in den Einstellungen hinterlegt werden.', 10, CMuted, False, TTextAlign.Center);
+        System.StrUtils.IfThen(CodexAuthenticationMessage(FSnapshot.CodexError) <> '',
+          CodexAuthenticationMessage(FSnapshot.CodexError),
+          'Kein Limit geliefert. Ein Budget kann in den Einstellungen hinterlegt werden.'),
+        10, CMuted, False, TTextAlign.Center);
 end;
 
 procedure TDashboardRenderer.DrawCodex(const ACanvas: TCanvas;  const ARect: TRectF);
@@ -851,7 +954,10 @@ var
     if AAvailable then
       Result := AText
     else
-      Result := 'Abfrage nicht verfügbar';
+      if CodexAuthenticationMessage(FSnapshot.CodexError) <> '' then
+        Result := 'ChatGPT-Anmeldung erforderlich'
+      else
+        Result := 'Abfrage nicht verfügbar';
   end;
 
   function MonthDetail: string;
@@ -863,35 +969,38 @@ var
   end;
 
 begin
-  if FSnapshot.CodexTodayUsageAvailable then
+  if not FSnapshot.CodexTodayUsageAvailable and
+    (CodexAuthenticationMessage(FSnapshot.CodexError) <> '') then
+    TodayDetail := 'ChatGPT-Anmeldung erforderlich'
+  else if FSnapshot.CodexTodayUsageAvailable then
     TodayDetail := 'lokaler Kalendertag'
   else
     TodayDetail := 'Heute noch nicht gemeldet';
-  Box(ACanvas, ARect, CBluePanel, CBlueBorder);
+  Box(ACanvas, ARect, CCodexPanel, CCodexBorder);
   Text(ACanvas, TRectF.Create(ARect.Left + 15 * FScale, ARect.Top + 5 * FScale,
     ARect.Right - 12 * FScale, ARect.Top + 34 * FScale),
-    'Codex · ChatGPT-Nutzung', 15, CText, True);
+    'Codex · ChatGPT-Nutzung', 15, CCodex, True);
   Gap := 8 * FScale;
   W := (ARect.Width - 30 * FScale - Gap * 3) / 4;
   DrawKpi(ACanvas, TRectF.Create(ARect.Left + 15 * FScale, ARect.Top + 38 * FScale,
     ARect.Left + 15 * FScale + W, ARect.Bottom - 10 * FScale),
     'Tokens gesamt', TokenValue(FSnapshot.CodexLifetimeTokens,
       FSnapshot.CodexLifetimeAvailable), UsageDetail('lokaler Codex App Server',
-      FSnapshot.CodexLifetimeAvailable));
+      FSnapshot.CodexLifetimeAvailable), False, True);
   DrawKpi(ACanvas, TRectF.Create(ARect.Left + 15 * FScale + (W + Gap),
     ARect.Top + 38 * FScale, ARect.Left + 15 * FScale + (W + Gap) + W,
     ARect.Bottom - 10 * FScale), 'Tokens heute', TokenValue(FSnapshot.CodexTodayTokens,
-      FSnapshot.CodexTodayUsageAvailable), TodayDetail);
+      FSnapshot.CodexTodayUsageAvailable), TodayDetail, False, True);
   DrawKpi(ACanvas, TRectF.Create(ARect.Left + 15 * FScale + 2 * (W + Gap),
     ARect.Top + 38 * FScale, ARect.Left + 15 * FScale + 2 * (W + Gap) + W,
     ARect.Bottom - 10 * FScale), 'Tokens · 7 Tage',
     TokenValue(FSnapshot.CodexSevenDayTokens, FSnapshot.CodexDailyUsageAvailable),
-    UsageDetail('rollierend', FSnapshot.CodexDailyUsageAvailable));
+    UsageDetail('rollierend', FSnapshot.CodexDailyUsageAvailable), False, True);
   DrawKpi(ACanvas, TRectF.Create(ARect.Left + 15 * FScale + 3 * (W + Gap),
     ARect.Top + 38 * FScale, ARect.Right - 15 * FScale, ARect.Bottom - 10 * FScale),
     'Tokens · Monat', TokenValue(FSnapshot.CodexMonthTokens,
       FSnapshot.CodexDailyUsageAvailable), UsageDetail(MonthDetail,
-      FSnapshot.CodexDailyUsageAvailable));
+      FSnapshot.CodexDailyUsageAvailable), False, True);
 end;
 
 procedure TDashboardRenderer.Render(const ACanvas: TCanvas; const ARect: TRectF);

@@ -253,6 +253,77 @@ begin
   end;
 end;
 
+procedure TestDailyUsage;
+var
+  Client: TTestClient;
+  Snapshot, Viewer: TUsageSnapshot;
+  Days: TArray<TDailyChartDay>;
+  Rejected: Boolean;
+begin
+  Client := TTestClient.Create;
+  Snapshot := TUsageSnapshot.Create;
+  Viewer := TUsageSnapshot.Create;
+  try
+    Snapshot.LastUpdated := TTimeZone.Local.ToLocalTime(EncodeDate(2026, 3, 1) + 0.5);
+    Client.Usage(Snapshot, '{"dailyUsageBuckets":[' +
+      '{"startDate":"2026-03-01T00:00:00+12:00","tokens":9007199254740991},' +
+      '{"startDate":"2026-02-27","tokens":0},' +
+      '{"startDate":"2026-03-01","tokens":2},' +
+      '{"startDate":"2026-02-26","tokens":100},' +
+      '{"startDate":"2026-03-02","tokens":200}]}');
+    Check(Length(Snapshot.CodexDailyUsage) = 4, 'Duplicate calendar days must be merged');
+    Days := Snapshot.GetDailyChartDays(3);
+    Check(Length(Days) = 3, 'Codex alone must populate the daily chart');
+    Check(Days[0].HasCodexData and (Days[0].CodexTokens = 0),
+      'A reported zero must remain available');
+    Check(not Days[1].HasCodexData, 'A missing bucket must leave a gap');
+    Check((Days[2].Day = EncodeDate(2026, 3, 1)) and Days[2].HasCodexData and
+      (Days[2].CodexTokens = 9007199254740993) and not Days[2].HasTokenData,
+      'Calendar labels, exact token sums or API availability changed');
+
+    Viewer.Assign(Snapshot);
+    Inc(Snapshot.CodexDailyUsage[0].Tokens);
+    Days := Viewer.GetDailyChartDays(3);
+    Check(Days[2].CodexTokens = 9007199254740993, 'Assign shared the Codex daily array');
+    Snapshot.FromJson(Viewer.ToJson);
+    Days := Snapshot.GetDailyChartDays(3);
+    Check(Days[0].HasCodexData and (Days[0].CodexTokens = 0) and
+      not Days[1].HasCodexData and (Days[2].CodexTokens = 9007199254740993),
+      'Viewer transfer changed the daily Codex series');
+    SetLength(Snapshot.DailyModelUsage, 1);
+    Snapshot.DailyModelUsage[0].Day := Days[2].Day;
+    Snapshot.DailyModelUsage[0].HasTokenData := True;
+    Snapshot.DailyModelUsage[0].Tokens := 42;
+    Days := Snapshot.GetDailyChartDays(3);
+    Check((Days[2].Tokens = 42) and (Days[2].CodexTokens = 9007199254740993),
+      'API and Codex tokens must stay separate on the same day');
+    Snapshot.FromJson('{"codexDailyUsageAvailable":true,"codexTodayTokens":23}');
+    Check((Length(Snapshot.CodexDailyUsage) = 0) and (Snapshot.CodexTodayTokens = 23),
+      'Legacy snapshots must retain totals without inventing daily data');
+
+    Rejected := False;
+    try
+      Client.Usage(Viewer, '{"dailyUsageBuckets":[' +
+        '{"startDate":"2026-02-27","tokens":7},{"startDate":"2026-02-29","tokens":3}]}');
+    except
+      on E: EConvertError do
+        Rejected := True;
+    end;
+    Check(Rejected and (Length(Viewer.CodexDailyUsage) = 0),
+      'A failed refresh retained stale or partial daily values');
+    Viewer.MakeDemo;
+    Days := Viewer.GetDailyChartDays;
+    Check(Days[High(Days)].HasCodexData and (Days[High(Days)].CodexTokens = Viewer.CodexTodayTokens),
+      'Demo chart and today summary differ');
+    Viewer.Clear;
+    Check(Length(Viewer.CodexDailyUsage) = 0, 'Clear retained Codex daily usage');
+  finally
+    Viewer.Free;
+    Snapshot.Free;
+    Client.Free;
+  end;
+end;
+
 procedure RunTests;
 var
   Client: TTestClient;
@@ -270,18 +341,20 @@ begin
     Client.Usage(Snapshot, '{"summary":{"lifetimeTokens":40000000000},' +
       '"dailyUsageBuckets":[{"startDate":"' + TodayText + '","tokens":25},' +
       '{"startDate":"' + YesterdayText + '","tokens":100},' +
+      '{"startDate":"' + TodayText + '","tokens":5},' +
       '{"startDate":"' + OldText + '","tokens":1000}]}');
     Check(Snapshot.CodexLifetimeAvailable and Snapshot.CodexDailyUsageAvailable and Snapshot.CodexTodayUsageAvailable,
       'Complete usage response was marked unavailable');
     Check(Snapshot.CodexLifetimeTokens = 40000000000, 'Lifetime Int64 changed');
-    Check(Snapshot.CodexTodayTokens = 25, 'Today aggregation is wrong');
-    Check(Snapshot.CodexSevenDayTokens = 125, 'Seven-day boundary is wrong');
+    Check(Snapshot.CodexTodayTokens = 30, 'Today aggregation is wrong');
+    Check(Snapshot.CodexSevenDayTokens = 130, 'Seven-day boundary is wrong');
 
     Client.Usage(Snapshot,
       '{"summary":{"lifetimeTokens":null},"dailyUsageBuckets":[]}');
     Check(Snapshot.CodexUsageAvailable and
       not Snapshot.CodexLifetimeAvailable and Snapshot.CodexDailyUsageAvailable,
       'Missing lifetime must not hide an available empty daily series');
+    Check(Length(Snapshot.CodexDailyUsage) = 0, 'Empty daily series retained old values');
     Check(not Snapshot.CodexTodayUsageAvailable,
       'An empty daily series must not invent a reported zero for today');
 
@@ -372,6 +445,7 @@ begin
     TestDashboardHome;
     TestChildEnvironment;
     TestUsageCredits;
+    TestDailyUsage;
     RunTests;
     Writeln('CODEX_PARSER_TESTS_OK');
   except

@@ -33,6 +33,7 @@ uses
     Dashboard.Tray,
     Dashboard.LimitNotifications,
     Dashboard.Instance,
+    Dashboard.CodexLogin,
   {$IFEND}
   Dashboard.OpenAI;
 
@@ -68,6 +69,9 @@ type
     FSettingsLayoutBusy: Boolean;
     {$IFDEF MSWINDOWS}
       FKeyEdit: TEdit;
+      FCodexLoginButton: TButton;
+      FCodexLogin: TDashboardCodexLogin;
+      FLoginRefreshPending: Boolean;
       FStartInTrayCheck: TCheckBox;
     {$IFEND}
     FCollectorEdit: TEdit;
@@ -140,6 +144,7 @@ type
     procedure MinimizeApplication(Sender: TObject);
     {$IFDEF MSWINDOWS}
       procedure DeleteKey(Sender: TObject);
+      procedure BeginCodexLogin(Sender: TObject);
       procedure TrayAction(Sender: TObject; AAction: TTrayAction);
       procedure EnterCollectorMode(Sender: TObject);
       procedure ToggleDashboard;
@@ -150,6 +155,7 @@ type
       procedure CheckTrayRecovery;
     {$IFEND}
     procedure BeginRefresh;
+    procedure QueueRefreshStatus(const AStatus: string);
     procedure QueueRefreshProgress(const ANewSnapshot: TUsageSnapshot; const AStatus: string);
     procedure ApplyRefresh(const ANewSnapshot: TUsageSnapshot; const ASuccess: Boolean;
       const AError: string; const AComplete: Boolean = True);
@@ -191,7 +197,8 @@ uses
   FMX.BehaviorManager,
   Dashboard.Secrets,
   Dashboard.Pricing,
-  Dashboard.ModelMetadata
+  Dashboard.ModelMetadata,
+  Dashboard.CodexAuth
   {$IFDEF MSWINDOWS}
     , FMX.Platform.Win
   {$IFEND}
@@ -234,6 +241,9 @@ begin
   {$IFEND}
   BuildUi;
   FCodexClient := TCodexClient.Create;
+  {$IFDEF MSWINDOWS}
+    FCodexLogin := TDashboardCodexLogin.Create;
+  {$ENDIF}
   FPublisher := TSnapshotPublisher.Create(FSettings.ListenPort, FSettings.ViewerToken);
   StartPublisher;
   FNextRefresh := 0;
@@ -284,6 +294,7 @@ destructor TMainForm.Destroy;
 begin
   FClosing := True;
   {$IFDEF MSWINDOWS}
+    FreeAndNil(FCodexLogin);
     FreeAndNil(FLimitNotifications);
     FreeAndNil(FTray);
   {$IFEND}
@@ -527,6 +538,10 @@ begin
     FKeyEdit := NewEdit(True);
     FKeyEdit.TextPrompt := 'sk-admin-…';
     AddSettingsRow([AddSettingsField('OpenAI Organization Admin-Key (leer = unverändert)', FKeyEdit)]);
+    FCodexLoginButton := NewButton('Mit ChatGPT anmelden …', BeginCodexLogin);
+    FCodexLoginButton.Height := 76;
+    FCodexLoginButton.TextSettings.WordWrap := True;
+    AddSettingsRow([FCodexLoginButton]);
   {$ELSE}
     AddSettingsRow([AddSettingsLabel('Android erhält die Werte vom Windows-Sammler.', 28, 54, 604)]);
   {$IFEND}
@@ -1487,6 +1502,25 @@ begin
   end;
 end;
 
+procedure TMainForm.BeginCodexLogin(Sender: TObject);
+var ErrorText: string;
+begin
+  RegisterInteraction;
+  if FCodexLogin.Start(ErrorText) then
+  begin
+    FCodexLoginButton.Enabled := False;
+    FMessageLabel.TextSettings.FontColor := TextColor;
+    FMessageLabel.Text := 'Bitte im Browser mit dem ChatGPT-Konto anmelden. Das Dashboard aktualisiert sich anschließend automatisch.';
+    FDataStatusLabel.Text := 'ChatGPT-Anmeldung läuft …';
+  end
+  else
+  begin
+    FMessageLabel.TextSettings.FontColor := TAlphaColor($FFFF8A80);
+    FMessageLabel.Text := 'Anmeldung konnte nicht gestartet werden: ' + ErrorText;
+  end;
+  LayoutSettingsControls;
+end;
+
 procedure TMainForm.DeleteKey(Sender: TObject);
 var
   ErrorText: string;
@@ -1551,6 +1585,9 @@ begin
       ErrorText: string;
     begin
       NewSnapshot := TUsageSnapshot.Create;
+      Success := False;
+      ErrorText := '';
+      try
       {$IFDEF MSWINDOWS}
         if AdminKey = '' then
         begin
@@ -1578,19 +1615,31 @@ begin
                   EnrichModelCatalog(ACoreSnapshot.PriceCatalog, False);
                   if FirstRefresh then
                     QueueRefreshProgress(ACoreSnapshot, 'Codex wird geladen …');
+                  if not FirstRefresh then QueueRefreshStatus('Codex wird aktualisiert …');
                   if not FClosing then
                     FCodexClient.Enrich(ACoreSnapshot, CodexError);
+                  if not FirstRefresh then QueueRefreshStatus('Weitere API-Dienste werden geladen …');
                   if FirstRefresh then
                     QueueRefreshProgress(ACoreSnapshot, 'Weitere Details werden geladen …');
                 end);
               if not FClosing then
               begin
-                NewSnapshot.PriceCatalog := GetModelPriceCatalog(True);
-                EnrichModelCatalog(NewSnapshot.PriceCatalog, True,
-                  function: string
+                QueueRefreshStatus('Modellinformationen werden aktualisiert …');
+                try
+                  NewSnapshot.PriceCatalog := GetModelPriceCatalog(True);
+                  EnrichModelCatalog(NewSnapshot.PriceCatalog, True,
+                    function: string
+                    begin
+                      Result := Client.ReadModelListJson;
+                    end);
+                except
+                  on E: Exception do
                   begin
-                    Result := Client.ReadModelListJson;
-                  end);
+                    { Reference data must never discard completed usage data. }
+                    if Success then NewSnapshot.StatusText := 'Aktuell · Modellinformationen unvollständig';
+                    FPlatform.LogWindowsEvent('Refresh reference data failed: ' + E.ClassName + ': ' + E.Message);
+                  end;
+                end;
               end;
             end
             else
@@ -1612,7 +1661,9 @@ begin
           begin
             if CodexError <> '' then
             begin
-              if NewSnapshot.CodexRateLimitsAvailable or NewSnapshot.CodexUsageAvailable then
+              if CodexAuthenticationMessage(CodexError) <> '' then
+                NewSnapshot.StatusText := Copy(CodexError, 1, Pos('.', CodexError) - 1)
+              else if NewSnapshot.CodexRateLimitsAvailable or NewSnapshot.CodexUsageAvailable then
                 NewSnapshot.StatusText := 'Aktuell · Codex teilweise nicht verfügbar'
               else
                 NewSnapshot.StatusText := 'Aktuell · Codex nicht verfügbar';
@@ -1629,6 +1680,13 @@ begin
           EnrichModelCatalog(NewSnapshot.PriceCatalog, True);
         end;
       {$ENDIF}
+      except
+        on E: Exception do
+        begin
+          Success := False;
+          ErrorText := 'Aktualisierung fehlgeschlagen: ' + E.Message;
+        end;
+      end;
       TThread.ForceQueue(TThread.CurrentThread,
         procedure
         begin
@@ -1642,6 +1700,21 @@ begin
     end);
   FWorker.FreeOnTerminate := False;
   FWorker.Start;
+end;
+
+procedure TMainForm.QueueRefreshStatus(const AStatus: string);
+begin
+  {$IFDEF MSWINDOWS}
+    FPlatform.LogWindowsEvent('Refresh phase: ' + AStatus);
+  {$ENDIF}
+  TThread.ForceQueue(TThread.CurrentThread,
+    procedure
+    begin
+      if FClosing then Exit;
+      FSnapshot.StatusText := AStatus;
+      FPublisher.Publish(FSnapshot);
+      FPaintBox.Repaint;
+    end);
 end;
 
 procedure TMainForm.QueueRefreshProgress(const ANewSnapshot: TUsageSnapshot;
@@ -1675,6 +1748,7 @@ procedure TMainForm.ApplyRefresh(const ANewSnapshot: TUsageSnapshot;
 var
   PreviousCostToday: Double;
   PreviousCodexTodayTokens, PreviousCodexSevenDayTokens, PreviousCodexMonthTokens: Int64;
+  PreviousCodexDays: TArray<TCodexDailyUsage>;
   PreserveCostToday, PreserveCodexToday, PreserveCodexDailyUsage: Boolean;
   PreviousUtcDay, NewUtcDay: TDateTime;
   DailyCost: TDailyCost;
@@ -1687,6 +1761,7 @@ begin
   end;
   if ASuccess then
   begin
+    NewUtcDay := 0;
     PreserveCostToday := False;
     PreserveCodexToday := False;
     PreserveCodexDailyUsage := False;
@@ -1704,6 +1779,8 @@ begin
     PreviousCodexTodayTokens := FSnapshot.CodexTodayTokens;
     PreviousCodexSevenDayTokens := FSnapshot.CodexSevenDayTokens;
     PreviousCodexMonthTokens := FSnapshot.CodexMonthTokens;
+    if PreserveCodexDailyUsage then
+      PreviousCodexDays := FSnapshot.CodexDailyUsage;
     if PreserveCostToday then
     begin
       TodayCostIndex := -1;
@@ -1729,6 +1806,7 @@ begin
     FSnapshot.Recalculate;
     if PreserveCodexDailyUsage then
     begin
+      FSnapshot.CodexDailyUsage := PreviousCodexDays;
       FSnapshot.CodexSevenDayTokens := PreviousCodexSevenDayTokens;
       FSnapshot.CodexMonthTokens := PreviousCodexMonthTokens;
       FSnapshot.CodexDailyUsageAvailable := True;
@@ -1736,6 +1814,13 @@ begin
     end;
     if PreserveCodexToday then
     begin
+      if not PreserveCodexDailyUsage then
+      begin
+        I := Length(FSnapshot.CodexDailyUsage);
+        SetLength(FSnapshot.CodexDailyUsage, I + 1);
+        FSnapshot.CodexDailyUsage[I].Day := DateOf(FSnapshot.LastUpdated);
+        FSnapshot.CodexDailyUsage[I].Tokens := PreviousCodexTodayTokens;
+      end;
       FSnapshot.CodexTodayTokens := PreviousCodexTodayTokens;
       FSnapshot.CodexTodayUsageAvailable := True;
       FSnapshot.CodexUsageAvailable := True;
@@ -1748,7 +1833,8 @@ begin
       FSnapshot.MakeDemo;
     FSnapshot.StatusText := 'Veraltet · ' + AError;
   end;
-  if AComplete then
+  if AComplete and (ASuccess or
+    (ANewSnapshot.PriceCatalog.UpdatedAt > FSnapshot.PriceCatalog.UpdatedAt)) then
     FSnapshot.PriceCatalog := ANewSnapshot.PriceCatalog;
   FPublisher.Publish(FSnapshot);
   if FDetails.Visible then
@@ -1756,6 +1842,11 @@ begin
     FDetails.Refresh;
     FormResized(Self);
   end;
+  {$IFDEF MSWINDOWS}
+  if (FCodexLogin <> nil) and FCodexLogin.Active then
+    FDataStatusLabel.Text := 'ChatGPT-Anmeldung läuft …'
+  else
+  {$ENDIF}
   if FSnapshot.CodexError <> '' then
     FDataStatusLabel.Text := 'Codex: ' + FSnapshot.CodexError
   else if FSnapshot.CodexUsageAvailable then
@@ -1829,6 +1920,10 @@ end;
 procedure TMainForm.TimerTick(Sender: TObject);
 var
   ExternalNow: Boolean;
+  RefreshError: string;
+  {$IFDEF MSWINDOWS}
+    LoginSucceeded: Boolean;
+  {$ENDIF}
 begin
   if FClosing then
     Exit;
@@ -1839,7 +1934,49 @@ begin
       RestoreFromTaskbar(Self);
     end;
     CheckTrayRecovery;
+    if (FCodexLogin <> nil) and FCodexLogin.Poll(LoginSucceeded) then
+    begin
+      FCodexLoginButton.Enabled := True;
+      if LoginSucceeded then
+      begin
+        FMessageLabel.Text := 'ChatGPT-Anmeldung gespeichert. Die Daten werden erneut abgerufen.';
+        FMessageLabel.TextSettings.FontColor := TextColor;
+        FLoginRefreshPending := True;
+      end
+      else
+      begin
+        FMessageLabel.Text := 'ChatGPT-Anmeldung nicht abgeschlossen. Bitte erneut versuchen; Codex muss auf diesem PC installiert sein.';
+        FMessageLabel.TextSettings.FontColor := TAlphaColor($FFFF8A80);
+      end;
+      LayoutSettingsControls;
+    end;
+    if FLoginRefreshPending and not FFetching and
+      ((FWorker = nil) or FWorker.Finished) then
+    begin
+      FCodexClient.Stop;
+      FLoginRefreshPending := False;
+      FNextRefresh := 0;
+    end;
   {$IFEND}
+  { A terminated worker with an uncaught exception cannot post completion.
+    Do not recover merely because Finished is true: a normal completion may
+    still be waiting in the main-thread queue. }
+  if FFetching and (FWorker <> nil) and FWorker.Finished and
+    (FWorker.FatalException <> nil) then
+  begin
+    if FWorker.FatalException is Exception then
+      RefreshError := Exception(FWorker.FatalException).Message
+    else
+      RefreshError := FWorker.FatalException.ClassName;
+    FFetching := False;
+    FNextRefresh := IncSecond(Now, FSettings.RefreshSeconds);
+    FSnapshot.StatusText := 'Aktualisierung fehlgeschlagen: ' + RefreshError;
+    FPublisher.Publish(FSnapshot);
+    FPaintBox.Repaint;
+    {$IFDEF MSWINDOWS}
+      FPlatform.LogWindowsEvent('Refresh worker failed: ' + RefreshError);
+    {$ENDIF}
+  end;
   if (FWorker <> nil) and FWorker.Finished and not FFetching then
     FreeAndNil(FWorker);
   FPlatform.Tick(FSettings.KeepAwakeStartHour, FSettings.KeepAwakeEndHour, FSettings.OtherDisplayIdleMinutes);

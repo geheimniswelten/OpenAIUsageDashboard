@@ -93,8 +93,7 @@ begin
   except
     on E: Exception do
     begin
-      MessageBox(0, PChar(E.Message), 'OpenAI Usage Dashboard',
-        MB_OK or MB_ICONERROR);
+      MessageBox(0, PChar(E.Message), 'OpenAI Usage Dashboard', MB_OK or MB_ICONERROR);
       ExitCode := 1;
     end;
   end;
@@ -104,3 +103,4 @@ begin
   Application.Run;
 {$ENDIF}
 end.
+

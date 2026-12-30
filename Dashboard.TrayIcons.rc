@@ -1,2 +1,3 @@
 // Separate from the IDE-managed project RES, which may be regenerated.
 TRAYWARNING ICON "assets\\OpenAIUsageDashboard-Warning.ico"
+CODEX_LOGIN_SCRIPT RCDATA "Codex-ChatGPT-Anmeldung.ps1"

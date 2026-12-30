@@ -23,6 +23,11 @@ type
     HasTokenData: Boolean;
   end;
 
+  TCodexDailyUsage = record
+    Day: TDateTime;
+    Tokens: Int64;
+  end;
+
   TDailyChartDay = record
     Day: TDateTime;
     Amount: Double;
@@ -31,6 +36,8 @@ type
     Tokens: Int64;
     HasRequestData: Boolean;
     HasTokenData: Boolean;
+    CodexTokens: Int64;
+    HasCodexData: Boolean;
   end;
 
   TModelUsage = record
@@ -91,6 +98,7 @@ type
     SourceText: string;
     DailyCosts: TArray<TDailyCost>;
     DailyModelUsage: TArray<TDailyModelUsage>;
+    CodexDailyUsage: TArray<TCodexDailyUsage>;
     Models: TArray<TModelUsage>;
     PriceCatalog: TModelPriceCatalog;
     Services: TArray<TServiceUsage>;
@@ -282,6 +290,7 @@ begin
   SourceText := '';
   DailyCosts := nil;
   DailyModelUsage := nil;
+  CodexDailyUsage := nil;
   Models := nil;
   PriceCatalog := GetBuiltInPriceCatalog;
   Services := nil;
@@ -323,6 +332,7 @@ begin
   SourceText := ASource.SourceText;
   DailyCosts := Copy(ASource.DailyCosts);
   DailyModelUsage := Copy(ASource.DailyModelUsage);
+  CodexDailyUsage := Copy(ASource.CodexDailyUsage);
   Models := Copy(ASource.Models);
   PriceCatalog := ASource.PriceCatalog;
   PriceCatalog.Models := Copy(ASource.PriceCatalog.Models);
@@ -348,7 +358,8 @@ var
   I, Index: Integer;
 begin
   Result := nil;
-  if (ACount <= 0) or ((Length(DailyCosts) = 0) and (Length(DailyModelUsage) = 0)) then
+  if (ACount <= 0) or ((Length(DailyCosts) = 0) and
+     (Length(DailyModelUsage) = 0) and (Length(CodexDailyUsage) = 0)) then
     Exit;
   if LastUpdated > 0 then
     TodayValue := DateOf(TTimeZone.Local.ToUniversalTime(LastUpdated))
@@ -373,6 +384,14 @@ begin
       Inc(Result[Index].Tokens, DailyModelUsage[I].Tokens);
       Result[Index].HasRequestData := Result[Index].HasRequestData or DailyModelUsage[I].HasRequestData;
       Result[Index].HasTokenData := Result[Index].HasTokenData or DailyModelUsage[I].HasTokenData;
+    end;
+  { Codex startDate is a calendar label. Match it directly to the chart day. }
+  for I := 0 to High(CodexDailyUsage) do
+    if (CodexDailyUsage[I].Day >= FirstDay) and (CodexDailyUsage[I].Day <= TodayValue) then
+    begin
+      Index := Trunc(CodexDailyUsage[I].Day) - Trunc(FirstDay);
+      Inc(Result[Index].CodexTokens, CodexDailyUsage[I].Tokens);
+      Result[Index].HasCodexData := True;
     end;
 end;
 
@@ -526,6 +545,7 @@ begin
   PeriodEnd := IncMonth(PeriodStart, 1);
   SetLength(DailyCosts, 30);
   SetLength(DailyModelUsage, Length(DailyCosts));
+  SetLength(CodexDailyUsage, Length(DailyCosts));
   for I := 0 to High(DailyCosts) do
   begin
     DailyCosts[I].Day := IncDay(UtcToday, I - High(DailyCosts));
@@ -539,10 +559,15 @@ begin
     DailyModelUsage[I].Tokens := DailyModelUsage[I].Requests * (1450 + I * 113);
     DailyModelUsage[I].HasRequestData := True;
     DailyModelUsage[I].HasTokenData := True;
+    CodexDailyUsage[I].Day := DailyCosts[I].Day;
+    CodexDailyUsage[I].Tokens := 141600000 + ((High(DailyCosts) - I) * 7 mod 13) * 68000000;
+    if CodexDailyUsage[I].Day >= PeriodStart then
+      Inc(CodexMonthTokens, CodexDailyUsage[I].Tokens);
     if I >= Length(DailyModelUsage) - 7 then
     begin
       Inc(Requests7Days, DailyModelUsage[I].Requests);
       Inc(Tokens7Days, DailyModelUsage[I].Tokens);
+      Inc(CodexSevenDayTokens, CodexDailyUsage[I].Tokens);
     end;
   end;
   RequestsToday := DailyModelUsage[High(DailyModelUsage)].Requests;
@@ -600,9 +625,7 @@ begin
   RateLimits[1].ResetsAt := IncHour(Now, 3);
   RateLimits[1].Available := True;
   CodexLifetimeTokens := 40300000000;
-  CodexTodayTokens := 141600000;
-  CodexSevenDayTokens := 4100000000;
-  CodexMonthTokens := 1300000000;
+  CodexTodayTokens := CodexDailyUsage[High(CodexDailyUsage)].Tokens;
   CodexUsageAvailable := True;
   CodexLifetimeAvailable := True;
   CodexDailyUsageAvailable := True;
@@ -674,6 +697,15 @@ begin
       A.AddElement(Item);
     end;
     A := TJSONArray.Create;
+    Root.AddPair('codexDailyUsage', A);
+    for I := 0 to High(CodexDailyUsage) do
+    begin
+      Item := TJSONObject.Create;
+      AddCalendarDay(Item, 'day', CodexDailyUsage[I].Day);
+      Item.AddPair('tokens', TJSONNumber.Create(CodexDailyUsage[I].Tokens));
+      A.AddElement(Item);
+    end;
+    A := TJSONArray.Create;
     Root.AddPair('models', A);
     for I := 0 to High(Models) do
     begin
@@ -738,7 +770,8 @@ var
   Root, Item: TJSONObject;
   Value: TJSONValue;
   A: TJSONArray;
-  I: Integer;
+  I, DayCount: Integer;
+  Usage: TCodexDailyUsage;
 begin
   Value := TJSONObject.ParseJSONValue(AJson);
   try
@@ -808,6 +841,24 @@ begin
         DailyModelUsage[I].HasRequestData := JsonBool(Item, 'hasRequestData');
         DailyModelUsage[I].HasTokenData := JsonBool(Item, 'hasTokenData');
       end;
+    end;
+    if Root.GetValue('codexDailyUsage') is TJSONArray then
+    begin
+      A := TJSONArray(Root.GetValue('codexDailyUsage'));
+      SetLength(CodexDailyUsage, A.Count);
+      DayCount := 0;
+      for I := 0 to A.Count - 1 do
+      begin
+        if not (A.Items[I] is TJSONObject) then
+          Continue;
+        Item := TJSONObject(A.Items[I]);
+        Usage.Day := ReadCalendarDay(Item, 'day');
+        if (Usage.Day <= 0) or not TryJsonInt64(Item, 'tokens', Usage.Tokens) or (Usage.Tokens < 0) then
+          Continue;
+        CodexDailyUsage[DayCount] := Usage;
+        Inc(DayCount);
+      end;
+      SetLength(CodexDailyUsage, DayCount);
     end;
     A := Root.GetValue('models') as TJSONArray;
     if A <> nil then
